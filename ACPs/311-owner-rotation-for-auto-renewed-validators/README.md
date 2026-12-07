@@ -103,10 +103,12 @@ A `SetAutoRenewedValidatorOwnerTx` is valid only if all of the following hold:
 
 ### Execution
 
-1. Record the transaction as the latest rotation for (`TxID`, `Role`). The change takes effect immediately.
+1. Store `Owner` in state as the owner in effect for (`TxID`, `Role`), replacing any earlier rotation of that role. The change takes effect immediately.
 2. Consume the inputs and produce the outputs.
 
 No other validator state changes. Weight, period, compounding, uptime and rewards are not affected.
+
+When the validator leaves the validator set, on the abort branch of any cycle or on a graceful exit, its stored owners are deleted. A role with no stored owner uses the owner from the creation transaction.
 
 ### Returning a rotated stake
 
@@ -119,8 +121,8 @@ The transaction uses the dynamic fee mechanism. Its intrinsic complexity is:
 | Dimension | Value |
 | :--- | :--- |
 | Bandwidth | base tx + 32 (txID) + 1 (role) + 4 (auth type ID) + 4 (credential type ID) + 4 (owner type ID) |
-| DBRead | 2 (staker tx, current owner) |
-| DBWrite | 1 (validator metadata) |
+| DBRead | 2 (staker tx, current owner of the role) |
+| DBWrite | 1 (owner of the role) |
 
 The complexity of `Auth`, of `Owner` and of the base tx inputs and outputs is added as for other transactions.
 
@@ -143,7 +145,7 @@ A reference implementation on AvalancheGo is open as a draft pull request: [ava-
 - the transaction type, codec registration, fee complexity and all `TxVisitor` implementations;
 - execution and verification (`vms/platformvm/txs/executor/auto_renewed_owner.go`);
 - reward payouts and the `SetAutoRenewedValidatorConfigTx` authority check, both using the owners in effect;
-- storage: validator metadata codec version 3 stores, per role, the ID of the latest rotation transaction;
+- storage: rotated owners are stored directly in state, in a prefix database keyed by staker transaction ID and role, the same way `TransferSubnetOwnershipTx` (ACP-31) stores Subnet owners. Validator metadata and its codec are unchanged. Entries are deleted when the validator exits;
 - the P-Chain wallet: builder, signer, backend, and the client resolving owners in effect;
 - `platform.getCurrentValidators` reporting the owners in effect.
 
@@ -155,7 +157,7 @@ Tests cover the following. Each listed check was also confirmed to fail when the
 - The stake is returned to the new owner with its original amounts, on both branches. Stakeable locktimes are kept.
 - After an authority rotation, the old authority's config transactions are rejected and the new authority's are accepted.
 - The transaction is rejected before activation and after the validator has exited.
-- Rotation records survive a metadata write and read.
+- Stored owners survive a commit and a restart, are read correctly through diffs and caches, and are deleted when the validator exits on either branch. A rotation survives the validator's renewal into the next cycle.
 - The API reports the owners in effect even when staker attributes are cached.
 
 An end-to-end test (`tests/e2e/p/owner_rotation.go`) runs the full flow against real nodes on a local network:
@@ -165,6 +167,7 @@ An end-to-end test (`tests/e2e/p/owner_rotation.go`) runs the full flow against 
 - A wallet built from scratch signs with the new authority, and the chain rejects the old one.
 - After one cycle, the withdrawn reward reaches the new owner.
 - The wallet rotates the stake owner and exits, and the 2,000 AVAX stake returns to the new stake owner.
+- A new node bootstraps the resulting chain.
 
 ## Security Considerations
 
@@ -176,21 +179,21 @@ An end-to-end test (`tests/e2e/p/owner_rotation.go`) runs the full flow against 
 
 **Ordering.** A rotation and a `RewardAutoRenewedValidatorTx` can land in the same block. Block execution is deterministic, and standard transactions in a proposal block run before the proposal transaction. So whether a payout uses the old or the new owner is determined by consensus, not by timing.
 
-**Liveness.** Reward processing reads the rotation transaction by ID, as it already reads the staker transaction. P-Chain transactions are not pruned, and transactions added earlier in the same block are visible to the proposal. A rotation therefore cannot prevent a validator from being rewarded or removed.
+**Liveness.** Reward processing reads the owners in effect from state, keyed by the staker transaction ID, and falls back to the creation owners when nothing is stored. Entries are written only by an executed rotation and deleted only when the validator exits. A rotation therefore cannot prevent a validator from being rewarded or removed.
 
 **Owners with a future locktime.** An owner whose `Locktime` is in the future cannot sign until then. If the validator authority is rotated to such an owner, config changes are frozen until the locktime passes, and so is a graceful exit. Wallets should warn about this.
 
-**Cost.** Each reward transaction does at most three extra transaction reads: one each for a rotated validation rewards, delegation rewards or stake owner. A `SetAutoRenewedValidatorConfigTx` for a validator whose authority was rotated does one extra read, so its intrinsic `DBRead` complexity should become 2 when this ACP activates. Rotation transactions pay the normal dynamic fee.
+**Cost.** Each reward transaction reads up to three stored owners: validation rewards, delegation rewards and stake. When the validator exits, up to four entries are deleted. Each `SetAutoRenewedValidatorConfigTx` reads the stored authority, so its intrinsic `DBRead` complexity should become 2 when this ACP activates. The reference implementation does not change this value yet. Rotation transactions pay the normal dynamic fee. Validators that never rotate store nothing.
 
 ## Design Rationale
 
-1. **One role per transaction.** Each transaction carries one `Auth` and replaces one owner, like `TransferSubnetOwnershipTx` (ACP-31), `SetAutoRenewedValidatorConfigTx` (ACP-236) and `DisableL1ValidatorTx` (ACP-77). It reuses the existing single-credential authorization check and stores one transaction ID per role. Rotating all roles takes up to four transactions. Wallets can issue them back-to-back, and the extra cost is small. Roles are independent, so a partly finished migration is safe.
+1. **One role per transaction.** Each transaction carries one `Auth` and replaces one owner, like `TransferSubnetOwnershipTx` (ACP-31), `SetAutoRenewedValidatorConfigTx` (ACP-236) and `DisableL1ValidatorTx` (ACP-77). It reuses the existing single-credential authorization check and stores one owner per role. Rotating all roles takes up to four transactions. Wallets can issue them back-to-back, and the extra cost is small. Roles are independent, so a partly finished migration is safe.
 2. **Immediate effect.** Reward and stake owners are read only when the validator is rewarded. Immediate effect therefore matches how ACP-236 applies `AutoCompoundRewardShares` to the current cycle's reward. For the validator authority, immediate effect cuts off a compromised key at once instead of after up to `MaxStakeDuration`. Deferring would need pending state and would not stop a holder of the current key, who could rotate under either rule.
 3. **Mixed stake owners.** If the `StakeOuts` have different owners, the stake owner cannot be rotated. AvalancheGo and avalanchejs wallets send stake from unlocked UTXOs to a single owner. Mixed owners arise only when stakeable-locked UTXOs are staked. Such validators can still rotate the other three roles. On exit, their stake returns to the original owners. Per-output rotation would need per-output state for a rare legacy case.
 
 ## Future Work
 
-- **Post-quantum owners.** The new stake owner must be a `secp256k1fx.OutputOwners` because the stake is returned as secp256k1fx outputs. An upgrade that adds post-quantum owners must also allow them here.
+- **Post-quantum owners.** Ava Labs has announced plans to add ML-DSA, SLH-DSA and secp256k1 hybrid owners to the P-Chain and X-Chain. Rotated owners are stored as owner values, not as references to transactions, so new owner types need no storage change, only codec registration. For auto-renewed validators, this transaction would then be the way to move to such owners without exiting. The new stake owner must currently be a `secp256k1fx.OutputOwners` because the stake is returned as secp256k1fx outputs. The upgrade that adds new owner types must define how stake is returned to them and relax this check.
 - **L1 validators.** `RemainingBalanceOwner` and `DeactivationOwner` of [ACP-77](../77-reinventing-subnets/README.md) validators are also fixed. They are set by the L1's validator manager and stored per `ValidationID`. The amount at risk is the validator's `Balance`, which the `DeactivationOwner` can already withdraw. A separate ACP should add an equivalent transaction keyed by `ValidationID`, authorized by the current owner and taking effect immediately.
 
 ## Open Questions
@@ -199,7 +202,7 @@ An end-to-end test (`tests/e2e/p/owner_rotation.go`) runs the full flow against 
 
 ## Acknowledgements
 
-Thanks to the authors of ACP-236 and ACP-31, whose designs this proposal builds on.
+Thanks to the authors of ACP-236 and ACP-31, whose designs this proposal builds on, and to [@Eelvanpsd](https://github.com/Eelvanpsd), who suggested storing rotated owners directly in state, as ACP-31 does.
 
 ## Copyright
 
